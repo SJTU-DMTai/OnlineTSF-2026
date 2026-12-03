@@ -1,4 +1,4 @@
-"""Collect Beam and fixed-32 oracle training data on ETTm1 history (20%-40%)."""
+"""Collect Beam and fixed-32 oracle training data on historical 20%-40% intervals."""
 
 import argparse
 import sys
@@ -17,6 +17,7 @@ from onlinetsf.decision.preparation import prepare_experiment
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--methods", nargs="+", choices=("dsof", "onenet", "fsnet"), required=True)
+    parser.add_argument("--dataset", choices=("ettm1", "etth2", "weather"), default="ettm1")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0", help="logical device after CUDA_VISIBLE_DEVICES mapping")
     parser.add_argument("--workers", type=int, help="override each YAML's search workers")
@@ -28,7 +29,7 @@ def main() -> None:
     config_root = Path(__file__).resolve().parents[1] / "configs"
     args.output.mkdir(parents=True, exist_ok=False)
     for method in args.methods:
-        config_path = config_root / f"selector_ettm1_{method}_manual.yaml"
+        config_path = config_root / f"selector_{args.dataset}_{method}_manual.yaml"
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         config["split"] = {"offline_fraction": .2, "train_end_fraction": .4, "test_end_fraction": 1.}
         config["forecast"]["device"] = args.device
