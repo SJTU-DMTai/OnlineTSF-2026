@@ -1,0 +1,41 @@
+# Forecast profiles and candidate catalogs are shared with decision experiments.
+seed: 0
+threads: 4
+data:
+  name: ettm1
+  path: ../data/ETTm1.csv
+  context_length: 96
+  horizon: 24
+  include_time_features: true
+forecast:
+  profiles: profiles.yaml
+  strategy: onenet
+  device: cuda:0
+  epochs: 6
+  batch_size: 32
+actions: actions/onenet_manual.yaml
+split:
+  offline_fraction: 0.2
+  train_end_fraction: 0.6
+  test_end_fraction: 1.0
+collection:
+  feature_window: 32
+  error_window: 128
+rl:
+  episodes: 20
+  validation_fraction: 0.2
+  hidden_sizes: [128, 64]
+  device: cpu
+  seed: 0
+  gamma: 1.0
+  learning_rate: 0.0001
+  buffer_size: null  # automatic: two complete training trajectories
+  batch_size: 64
+  learning_starts: null  # automatic: one complete training trajectory
+  train_every: 1
+  target_update_every: 500
+  epsilon_start: 1.0
+  epsilon_end: 0.05
+  exploration_fraction: 0.25  # fraction of the post-warmup interaction budget
+  epsilon_decay_steps: null  # optional explicit override
+  max_grad_norm: 1.0

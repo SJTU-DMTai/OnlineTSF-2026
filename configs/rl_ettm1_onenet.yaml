@@ -1,0 +1,45 @@
+# ETTm1 onenet: aligned with selector_ettm1_onenet_manual.yaml.
+# Offline 0%-20%, DQN training 20%-40%, online testing 40%-100%.
+# Use every causal state feature plus update history; save the final episode.
+seed: 0
+threads: 4
+data:
+  name: ettm1
+  path: ../data/ETTm1.csv
+  context_length: 96
+  horizon: 24
+  include_time_features: true
+forecast:
+  profiles: profiles.yaml
+  strategy: onenet
+  device: cuda:0
+  epochs: 6
+  batch_size: 32
+actions: actions/onenet_manual.yaml
+split:
+  offline_fraction: 0.2
+  train_end_fraction: 0.4
+  test_end_fraction: 1.0
+collection:
+  feature_window: 32
+  error_window: 128
+rl:
+  episodes: 20
+  validation_fraction: 0.0
+  hidden_sizes:
+  - 128
+  - 64
+  device: cuda:0
+  seed: 0
+  gamma: 1.0
+  learning_rate: 0.0001
+  buffer_size: null
+  batch_size: 64
+  learning_starts: null
+  train_every: 1
+  target_update_every: 500
+  epsilon_start: 1.0
+  epsilon_end: 0.05
+  exploration_fraction: 0.25
+  epsilon_decay_steps: null
+  max_grad_norm: 1.0
