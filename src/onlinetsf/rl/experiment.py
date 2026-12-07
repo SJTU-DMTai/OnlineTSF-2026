@@ -19,7 +19,8 @@ from .environment import OnlineEnvironment
 from .policy import DQNPolicy, StateEncoder
 
 
-def run_episode(environment: OnlineEnvironment, policy: DQNPolicy, agent: DQNAgent | None = None):
+def run_episode(environment: OnlineEnvironment, policy: DQNPolicy, agent: DQNAgent | None = None, *,
+                episode: int = 1, reward_writer: csv.DictWriter | None = None):
     """Close each transition with the next actual pre-update observation.
 
     The final transition terminates the finite training objective. Intermediate
@@ -27,7 +28,21 @@ def run_episode(environment: OnlineEnvironment, policy: DQNPolicy, agent: DQNAge
     """
     previous = None
     errors, rewards, losses = [], [], []
-    for step in environment.rollout(policy):
+    cumulative_reward = 0.0
+    for episode_step, step in enumerate(environment.rollout(policy), 1):
+        cumulative_reward += step.reward
+        if reward_writer is not None:
+            reward_writer.writerow({
+                "episode": episode, "episode_step": episode_step,
+                "environment_step": (episode - 1) * (environment.stop - environment.start) + episode_step,
+                "origin": step.origin,
+                "raw_target_start_row": step.origin + environment.dataset.context_length,
+                "action_index": step.action, "action_id": policy.catalog.ids[step.action],
+                "epsilon": policy.last_selection["epsilon"],
+                "frozen_mae": float(environment.frozen_maes[episode_step - 1]),
+                "policy_mae": step.mae, "reward": step.reward,
+                "cumulative_reward": cumulative_reward,
+            })
         if agent is not None and previous is not None:
             loss = agent.observe(previous.observation, previous.action, previous.reward, step.observation, False)
             if loss is not None:
@@ -89,6 +104,8 @@ def train_dqn(data_directory: Path, output: Path, options: dict | None = None):
         "prepared_sha256": hashlib.sha256((data_directory / "manifest.json").read_bytes()).hexdigest(),
         "config": asdict(config), "catalog": catalog.to_dict(), "feature_names": feature_names,
         "observation_names": encoder.names, "model_file": "model.pt",
+        "train_rewards_file": "train_rewards.csv",
+        "reward_metric_scale": "offline-standardized MAE",
         "train_target_rows": [offline_end, validation_start],
         "validation_target_rows": [validation_start, history_end] if validation is not None else None,
         "train_origins": [start, stop],
@@ -109,7 +126,15 @@ def train_dqn(data_directory: Path, output: Path, options: dict | None = None):
           f"epsilon_decay_steps={agent.epsilon_decay_steps} selection={manifest['selection']}", flush=True)
     best = np.inf
     try:
-        with (output / "episodes.csv").open("w", encoding="utf-8", newline="") as handle:
+        with (
+            (output / "episodes.csv").open("w", encoding="utf-8", newline="") as handle,
+            (output / "train_rewards.csv").open("w", encoding="utf-8", newline="", buffering=1) as reward_handle,
+        ):
+            reward_writer = csv.DictWriter(reward_handle, fieldnames=[
+                "episode", "episode_step", "environment_step", "origin", "raw_target_start_row",
+                "action_index", "action_id", "epsilon", "frozen_mae", "policy_mae", "reward",
+                "cumulative_reward"])
+            reward_writer.writeheader()
             writer = csv.DictWriter(handle, fieldnames=[
                 "episode", "environment_steps", "updates", "epsilon", "train_mae", "train_mean_reward",
                 "validation_mae", "validation_mean_reward", "loss"])
@@ -117,7 +142,7 @@ def train_dqn(data_directory: Path, output: Path, options: dict | None = None):
             for episode in range(1, config.episodes + 1):
                 policy = DQNPolicy(agent.network, catalog, feature_names, hidden_sizes=config.hidden_sizes,
                                    epsilon=agent.epsilon, seed=config.seed + episode)
-                train_metrics = run_episode(training, policy, agent)
+                train_metrics = run_episode(training, policy, agent, episode=episode, reward_writer=reward_writer)
                 validation_metrics = {"mae": None, "mean_reward": None}
                 save_model = validation is None and episode == config.episodes
                 if validation is not None and agent.updates > 0:
