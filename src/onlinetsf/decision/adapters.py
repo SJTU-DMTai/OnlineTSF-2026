@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from ..forecasting import DLinearForecastBackbone, PatchTSTForecastBackbone
+from ..forecasting import DLinearForecastBackbone, PatchTSTForecastBackbone, TCNForecastBackbone
 from ..methods import DSOFMethod, FSNetMethod, OGDMethod, OneNetMethod
 from ..methods.dsof import DSOFReplayBuffer
 from ..methods.onenet import _ImmutableDeque
@@ -258,8 +258,8 @@ class OGDAdapter:
     """One optimizer step per complete sample, with selected backbone modules."""
 
     def __init__(self, method: OGDMethod) -> None:
-        if not isinstance(method.model, (DLinearForecastBackbone, PatchTSTForecastBackbone)):
-            raise TypeError("OGD update actions support DLinear and PatchTST backbones")
+        if not isinstance(method.model, (DLinearForecastBackbone, PatchTSTForecastBackbone, TCNForecastBackbone)):
+            raise TypeError("OGD update actions support DLinear, PatchTST and TCN backbones")
         if method.optimizer is None or method.loss_fn is None or method.update_steps != 1:
             raise ValueError("OGD update actions require an optimizer, a loss and update_steps=1")
         self.method = method

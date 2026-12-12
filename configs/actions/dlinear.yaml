@@ -1,0 +1,44 @@
+# seasonal：季节分量线性层；trend：趋势分量线性层。
+# 倍率乘以原生在线学习率。
+method: ogd
+actions:
+  # 1. 模块子集：全集、全部冻结，以及所有非空真子集。
+  - id: native
+    units: [seasonal, trend]
+  - id: frozen
+    units: []
+  - id: only_seasonal
+    units: [seasonal]
+  - id: only_trend
+    units: [trend]
+
+  # 2. 学习率倍率：全部模块更新，统一缩放学习率。
+  - id: lr0.1
+    units: [seasonal, trend]
+    learning_rate_scales: {seasonal: 0.1, trend: 0.1}
+  - id: lr0.3
+    units: [seasonal, trend]
+    learning_rate_scales: {seasonal: 0.3, trend: 0.3}
+  - id: lr0.5
+    units: [seasonal, trend]
+    learning_rate_scales: {seasonal: 0.5, trend: 0.5}
+  - id: lr2
+    units: [seasonal, trend]
+    learning_rate_scales: {seasonal: 2, trend: 2}
+  - id: lr3
+    units: [seasonal, trend]
+    learning_rate_scales: {seasonal: 3, trend: 3}
+
+  # 3. 模块与学习率组合（4 个）：单分量小步更新、双分量差异化适配。
+  - id: only_seasonal_lr0.3
+    units: [seasonal]
+    learning_rate_scales: {seasonal: 0.3}
+  - id: only_trend_lr0.3
+    units: [trend]
+    learning_rate_scales: {trend: 0.3}
+  - id: seasonal_fast_trend_slow
+    units: [seasonal, trend]
+    learning_rate_scales: {seasonal: 3, trend: 0.3}
+  - id: seasonal_slow_trend_fast
+    units: [seasonal, trend]
+    learning_rate_scales: {seasonal: 0.3, trend: 3}

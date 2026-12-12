@@ -240,6 +240,12 @@ class TCNForecastBackbone(ForecastBackbone):
         self.network = nn.Sequential(*blocks)
         self.head = nn.Linear(channels[-1], horizon * self.num_targets)
 
+    def parameter_groups(self) -> dict[str, list[nn.Parameter]]:
+        return {
+            "encoder": list(self.network.parameters()),
+            "head": list(self.head.parameters()),
+        }
+
     def forward(self, context: Tensor) -> Tensor:
         _validate_context(context, self.context_length, self.num_features)
         # Conv1d consumes [batch, channels, time]; its last position summarizes visible history.

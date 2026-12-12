@@ -1,0 +1,52 @@
+# embedding：patch 投影与位置编码；encoder：Transformer 编码器及输出归一化层。
+# head：预测头；倍率乘以原生在线学习率。
+method: ogd
+actions:
+  # 1. 模块子集：全集、全部冻结，以及所有非空真子集。
+  - id: native
+    units: [embedding, encoder, head]
+  - id: frozen
+    units: []
+  - id: only_embedding
+    units: [embedding]
+  - id: only_encoder
+    units: [encoder]
+  - id: only_head
+    units: [head]
+  - id: only_embedding+encoder
+    units: [embedding, encoder]
+  - id: only_embedding+head
+    units: [embedding, head]
+  - id: only_encoder+head
+    units: [encoder, head]
+
+  # 2. 学习率倍率：全部模块更新，统一缩放学习率。
+  - id: lr0.1
+    units: [embedding, encoder, head]
+    learning_rate_scales: {embedding: 0.1, encoder: 0.1, head: 0.1}
+  - id: lr0.3
+    units: [embedding, encoder, head]
+    learning_rate_scales: {embedding: 0.3, encoder: 0.3, head: 0.3}
+  - id: lr0.5
+    units: [embedding, encoder, head]
+    learning_rate_scales: {embedding: 0.5, encoder: 0.5, head: 0.5}
+  - id: lr2
+    units: [embedding, encoder, head]
+    learning_rate_scales: {embedding: 2, encoder: 2, head: 2}
+  - id: lr3
+    units: [embedding, encoder, head]
+    learning_rate_scales: {embedding: 3, encoder: 3, head: 3}
+
+  # 3. 模块与学习率组合（4 个）：预测头适配、冻结嵌入、分层步长。
+  - id: only_head_lr0.3
+    units: [head]
+    learning_rate_scales: {head: 0.3}
+  - id: only_head_lr3
+    units: [head]
+    learning_rate_scales: {head: 3}
+  - id: only_encoder+head_encoder_slow_head_fast
+    units: [encoder, head]
+    learning_rate_scales: {encoder: 0.3, head: 3}
+  - id: embedding_slow_encoder_medium_head_fast
+    units: [embedding, encoder, head]
+    learning_rate_scales: {embedding: 0.1, encoder: 0.3, head: 3}

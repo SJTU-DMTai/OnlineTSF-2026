@@ -1,0 +1,52 @@
+# long、short 在除 frozen 外的动作中默认更新，步长保持原值。
+# 学习率倍率仅作用于 time、variable、decision 网络。
+method: onenet
+actions:
+  # 1. 模块子集：全集、全部冻结，以及三个网络的所有非空真子集。
+  - id: native
+    units: [time, variable, decision, long, short]
+  - id: frozen
+    units: []
+  - id: only_time
+    units: [time, long, short]
+  - id: only_variable
+    units: [variable, long, short]
+  - id: only_decision
+    units: [decision, long, short]
+  - id: only_time+variable
+    units: [time, variable, long, short]
+  - id: only_time+decision
+    units: [time, decision, long, short]
+  - id: only_variable+decision
+    units: [variable, decision, long, short]
+
+  # 2. 学习率倍率：全部网络更新，统一缩放网络学习率。
+  - id: lr0.1
+    units: [time, variable, decision, long, short]
+    learning_rate_scales: {time: 0.1, variable: 0.1, decision: 0.1}
+  - id: lr0.3
+    units: [time, variable, decision, long, short]
+    learning_rate_scales: {time: 0.3, variable: 0.3, decision: 0.3}
+  - id: lr0.5
+    units: [time, variable, decision, long, short]
+    learning_rate_scales: {time: 0.5, variable: 0.5, decision: 0.5}
+  - id: lr2
+    units: [time, variable, decision, long, short]
+    learning_rate_scales: {time: 2, variable: 2, decision: 2}
+  - id: lr3
+    units: [time, variable, decision, long, short]
+    learning_rate_scales: {time: 3, variable: 3, decision: 3}
+
+  # 3. 模块与学习率组合（4 个）：单专家小步更新、决策快速适配。
+  - id: only_time_lr0.3
+    units: [time, long, short]
+    learning_rate_scales: {time: 0.3}
+  - id: only_variable_lr0.3
+    units: [variable, long, short]
+    learning_rate_scales: {variable: 0.3}
+  - id: only_decision_lr3
+    units: [decision, long, short]
+    learning_rate_scales: {decision: 3}
+  - id: experts_slow_decision_fast
+    units: [time, variable, decision, long, short]
+    learning_rate_scales: {time: 0.3, variable: 0.3, decision: 3}
