@@ -16,7 +16,7 @@ forecast:
 actions: actions/onenet_manual.yaml
 split:
   offline_fraction: 0.2
-  train_end_fraction: 0.6
+  train_end_fraction: 0.4
   test_end_fraction: 1.0
 collection:
   feature_window: 32
@@ -27,7 +27,7 @@ rl:
   hidden_sizes: [128, 64]
   device: cpu
   seed: 0
-  gamma: 1.0
+  gamma: 0.97
   learning_rate: 0.0001
   buffer_size: null  # automatic: two complete training trajectories
   batch_size: 64

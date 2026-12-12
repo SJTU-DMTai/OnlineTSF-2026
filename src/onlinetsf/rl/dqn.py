@@ -16,7 +16,7 @@ class DQNConfig:
     episodes: int = 20
     hidden_sizes: tuple[int, ...] = (128, 64)
     learning_rate: float = 0.0001
-    gamma: float = 1.0
+    gamma: float = 0.97
     buffer_size: int | None = None
     batch_size: int = 64
     learning_starts: int | None = None
@@ -104,6 +104,9 @@ class ReplayBuffer:
 
     def sample(self, batch_size: int):
         indices = self.rng.integers(len(self.rows), size=batch_size)
+        return self.batch_at(indices)
+
+    def batch_at(self, indices):
         observations, actions, rewards, next_observations, terminals = zip(
             *(self.rows[index] for index in indices))
         return (np.stack(observations), np.asarray(actions), np.asarray(rewards, dtype=np.float32),
@@ -139,6 +142,8 @@ class DQNAgent:
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=config.learning_rate)
         self.buffer = ReplayBuffer(capacity, config.seed)
         self.steps = self.updates = 0
+        self.td_debug_writer = None
+        self._td_debug_batch = None
 
     @property
     def epsilon(self):
@@ -155,16 +160,36 @@ class DQNAgent:
             return None
         return self.update()
 
+    @torch.no_grad()
+    def _td_targets(self, next_observations, rewards, terminals):
+        future_values = self.target(next_observations).max(dim=1).values
+        return rewards + self.config.gamma * (1 - terminals) * future_values
+
+    @torch.no_grad()
+    def _write_td_debug(self, phase):
+        if self._td_debug_batch is None:
+            # Keep a fixed batch even as replay slots are overwritten.
+            size = len(self.buffer)
+            indices = np.linspace(0, size - 1, min(64, size), dtype=int)
+            self._td_debug_batch = tuple(torch.as_tensor(array, device=self.device)
+                                         for array in self.buffer.batch_at(indices))
+        observations, actions, rewards, next_observations, terminals = self._td_debug_batch
+        values = self.network(observations).gather(1, actions[:, None]).squeeze(1)
+        targets = self._td_targets(next_observations, rewards, terminals)
+        self.td_debug_writer.writerows(
+            (self.updates, phase, index, value, target)
+            for index, (value, target) in enumerate(zip(values.tolist(), targets.tolist())))
+
     def update(self):
+        if self.td_debug_writer is not None and self.updates == 0:
+            self._write_td_debug("initial")
         observations, actions, rewards, next_observations, terminals = self.buffer.sample(self.config.batch_size)
         observations = torch.as_tensor(observations, device=self.device)
         next_observations = torch.as_tensor(next_observations, device=self.device)
         actions = torch.as_tensor(actions, dtype=torch.long, device=self.device)
         rewards = torch.as_tensor(rewards, device=self.device)
         terminals = torch.as_tensor(terminals, device=self.device)
-        with torch.no_grad():
-            future_values = self.target(next_observations).max(dim=1).values
-            targets = rewards + self.config.gamma * (1 - terminals) * future_values
+        targets = self._td_targets(next_observations, rewards, terminals)
         values = self.network(observations).gather(1, actions[:, None]).squeeze(1)
         loss = nn.functional.smooth_l1_loss(values, targets)
         if not torch.isfinite(loss):
@@ -175,5 +200,9 @@ class DQNAgent:
         self.optimizer.step()
         self.updates += 1
         if self.updates % self.config.target_update_every == 0:
+            if self.td_debug_writer is not None:
+                self._write_td_debug("before_sync")
             self.target.load_state_dict(self.network.state_dict())
+            if self.td_debug_writer is not None:
+                self._write_td_debug("after_sync")
         return float(loss.detach().cpu())

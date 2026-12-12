@@ -31,7 +31,7 @@ rl:
   - 64
   device: cuda:0
   seed: 0
-  gamma: 1.0
+  gamma: 0.97
   learning_rate: 0.0001
   buffer_size: null
   batch_size: 64

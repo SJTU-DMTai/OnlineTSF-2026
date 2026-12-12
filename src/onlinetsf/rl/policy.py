@@ -11,8 +11,11 @@ from ..decision.catalog import ActionCatalog
 from .dqn import QNetwork
 
 
+DURATION_LIMIT = 1024
+
+
 class StateEncoder:
-    """History counts decisions and enabled opportunities, never inferred SGD steps."""
+    """Causal state features and log-scaled durations capped at 1024 steps."""
 
     def __init__(self, catalog: ActionCatalog, feature_names: list[str]):
         if len(set(feature_names)) != len(feature_names):
@@ -20,10 +23,8 @@ class StateEncoder:
         self.catalog = catalog
         self.feature_names = list(feature_names)
         self.units = [unit.name for unit in catalog.capabilities.units]
-        self.names = ([*feature_names, *[f"missing_{name}" for name in feature_names]]
-                      + catalog.encoding_names + ["previous_action_steps", "arrived_feedback_count"]
-                      + [f"disabled_steps_{name}" for name in self.units]
-                      + [f"opportunity_count_{name}" for name in self.units])
+        self.names = ([*feature_names, "previous_action_steps"]
+                      + [f"disabled_steps_{name}" for name in self.units])
         self.last_index = None
         self.last_action = None
         self.action_steps = 0
@@ -38,23 +39,17 @@ class StateEncoder:
         else:
             self.action_steps = self.action_steps + 1 if action == self.last_action else 1
         active = action.units if action is not None else frozenset()
-        scales = action.learning_rate_scales if action is not None else {}
         for unit in self.units:
             self.disabled_steps[unit] = 0 if action is None or unit in active else self.disabled_steps[unit] + 1
         raw = np.asarray([state.features[name] for name in self.feature_names], dtype=float)
-        missing = ~np.isfinite(raw)
-        values = np.where(missing, 0.0, raw)
+        values = np.where(np.isfinite(raw), raw, 0.0)
         # A fixed transform is identical during learning and deployment and needs
         # no statistics fitted on validation or test observations.
         values = np.sign(values) * np.log1p(np.abs(values))
-        previous_action = ([float(unit in active) for unit in self.units]
-                           + [np.log(scales.get(unit.name, 1.0)) if unit.name in active else 0.0
-                              for unit in self.catalog.capabilities.units if unit.has_learning_rate])
-        history = ([np.log1p(self.action_steps), np.log1p(len(state.feedback))]
-                   + [np.log1p(self.disabled_steps[unit]) for unit in self.units]
-                   + [np.log1p(state.opportunity_counts.get(unit, 0)) for unit in self.units])
+        durations = [self.action_steps, *[self.disabled_steps[unit] for unit in self.units]]
+        history = np.log1p(np.minimum(durations, DURATION_LIMIT)) / np.log1p(DURATION_LIMIT)
         self.last_index, self.last_action = state.index, action
-        return np.asarray([*values, *missing.astype(float), *previous_action, *history], dtype=np.float32)
+        return np.asarray([*values, *history], dtype=np.float32)
 
 
 class DQNPolicy:

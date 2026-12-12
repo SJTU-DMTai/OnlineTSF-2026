@@ -20,7 +20,7 @@ from .policy import DQNPolicy, StateEncoder
 
 
 def run_episode(environment: OnlineEnvironment, policy: DQNPolicy, agent: DQNAgent | None = None, *,
-                episode: int = 1, reward_writer: csv.DictWriter | None = None):
+                episode: int = 1, reward_writer: csv.DictWriter | None = None, validation_writer=None):
     """Close each transition with the next actual pre-update observation.
 
     The final transition terminates the finite training objective. Intermediate
@@ -43,6 +43,10 @@ def run_episode(environment: OnlineEnvironment, policy: DQNPolicy, agent: DQNAge
                 "policy_mae": step.mae, "reward": step.reward,
                 "cumulative_reward": cumulative_reward,
             })
+        if validation_writer is not None:
+            action_id = policy.catalog.ids[step.action]
+            validation_writer.writerow((episode, step.origin, policy.last_selection["q_values"][action_id],
+                                        step.reward))
         if agent is not None and previous is not None:
             loss = agent.observe(previous.observation, previous.action, previous.reward, step.observation, False)
             if loss is not None:
@@ -105,6 +109,8 @@ def train_dqn(data_directory: Path, output: Path, options: dict | None = None):
         "config": asdict(config), "catalog": catalog.to_dict(), "feature_names": feature_names,
         "observation_names": encoder.names, "model_file": "model.pt",
         "train_rewards_file": "train_rewards.csv",
+        "td_debug_file": "td_debug.csv",
+        "validation_steps_file": "validation_steps.csv",
         "reward_metric_scale": "offline-standardized MAE",
         "train_target_rows": [offline_end, validation_start],
         "validation_target_rows": [validation_start, history_end] if validation is not None else None,
@@ -129,12 +135,18 @@ def train_dqn(data_directory: Path, output: Path, options: dict | None = None):
         with (
             (output / "episodes.csv").open("w", encoding="utf-8", newline="") as handle,
             (output / "train_rewards.csv").open("w", encoding="utf-8", newline="", buffering=1) as reward_handle,
+            (output / "td_debug.csv").open("w", encoding="utf-8", newline="") as td_handle,
+            (output / "validation_steps.csv").open("w", encoding="utf-8", newline="") as validation_handle,
         ):
             reward_writer = csv.DictWriter(reward_handle, fieldnames=[
                 "episode", "episode_step", "environment_step", "origin", "raw_target_start_row",
                 "action_index", "action_id", "epsilon", "frozen_mae", "policy_mae", "reward",
                 "cumulative_reward"])
             reward_writer.writeheader()
+            agent.td_debug_writer = csv.writer(td_handle)
+            agent.td_debug_writer.writerow(["updates", "phase", "sample_index", "q_value", "td_target"])
+            validation_writer = csv.writer(validation_handle)
+            validation_writer.writerow(["episode", "origin", "q_value", "reward"])
             writer = csv.DictWriter(handle, fieldnames=[
                 "episode", "environment_steps", "updates", "epsilon", "train_mae", "train_mean_reward",
                 "validation_mae", "validation_mean_reward", "loss"])
@@ -147,7 +159,8 @@ def train_dqn(data_directory: Path, output: Path, options: dict | None = None):
                 save_model = validation is None and episode == config.episodes
                 if validation is not None and agent.updates > 0:
                     policy = DQNPolicy(agent.network, catalog, feature_names, hidden_sizes=config.hidden_sizes)
-                    validation_metrics = run_episode(validation, policy)
+                    validation_metrics = run_episode(validation, policy, episode=episode,
+                                                     validation_writer=validation_writer)
                     if validation_metrics["mae"] < best:
                         best = validation_metrics["mae"]
                         manifest.update(best_episode=episode, best_validation_mae=best)
@@ -166,6 +179,8 @@ def train_dqn(data_directory: Path, output: Path, options: dict | None = None):
                        "validation_mean_reward": validation_metrics["mean_reward"], "loss": train_metrics["loss"]}
                 writer.writerow(row)
                 handle.flush()
+                td_handle.flush()
+                validation_handle.flush()
                 manifest.update(completed_episodes=episode, environment_steps=agent.steps, updates=agent.updates)
                 save_json(output / "manifest.json", manifest)
                 validation_label = "unused" if validation is None else "warmup"
