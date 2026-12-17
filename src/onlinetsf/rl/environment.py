@@ -1,7 +1,8 @@
-"""Historical online rollouts with an independent, fixed Frozen reference."""
+"""Historical online rollouts with independent Native and Frozen references."""
 
 import copy
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -13,7 +14,7 @@ from ..decision.rollout import advance, restore_rng, rng_state, step_dataset
 class ForecastStep:
     origin: int
     observation: np.ndarray
-    action: int
+    action: int | np.ndarray
     mae: float
     reward: float
 
@@ -30,22 +31,26 @@ class OnlineEnvironment:
         self.start, self.stop = start, stop
         self.random_state = random_state
         self.terminal = terminal
-        self._frozen_maes = None
         self.last_executor = None
 
-    @property
+    def _reference(self, action):
+        executor = copy.deepcopy(self.source)
+        executor.record_events = executor.track_metrics = False
+        executor.method.return_loss = False
+        errors, _ = advance(executor, self.dataset, self.start, self.stop, action, self.random_state,
+                            terminal=self.stop if self.terminal else None)
+        return errors
+
+    @cached_property
+    def native_maes(self):
+        return self._reference(self.source.method.capabilities.native_action())
+
+    @cached_property
     def frozen_maes(self):
-        if self._frozen_maes is None:
-            frozen = copy.deepcopy(self.source)
-            frozen.record_events = frozen.track_metrics = False
-            frozen.method.return_loss = False
-            self._frozen_maes, _ = advance(
-                frozen, self.dataset, self.start, self.stop, UpdateAction(), self.random_state,
-                terminal=self.stop if self.terminal else None)
-        return self._frozen_maes
+        return self._reference(UpdateAction())
 
     def rollout(self, policy):
-        reference = self.frozen_maes
+        reference = self.native_maes
         executor = copy.deepcopy(self.source)
         executor.record_events = executor.track_metrics = False
         executor.method.return_loss = False
@@ -67,5 +72,5 @@ class OnlineEnvironment:
             if not np.isfinite(mae):
                 raise FloatingPointError(f"nonfinite RL prediction at {origin}")
             executor._events.clear()
-            yield ForecastStep(origin, policy.observation.copy(), policy.action_index,
+            yield ForecastStep(origin, policy.observation.copy(), policy.replay_action,
                                mae, float(reference[offset] - mae))

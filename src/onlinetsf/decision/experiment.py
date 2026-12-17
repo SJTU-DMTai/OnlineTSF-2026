@@ -180,7 +180,7 @@ def train_experiment(data_directory: Path, output: Path, options: dict | None = 
 
 def evaluate_policy(executor: OnlineExecutor, dataset, start: int, stop: int, output: Path,
                     *, name: str, target_mean: np.ndarray, target_std: np.ndarray, terminal: bool = True,
-                    compact_output: bool = False) -> dict:
+                    compact_output: bool = False, save_prediction_arrays: bool = True) -> dict:
     """Score the same causal stream with optional per-origin artifacts."""
     if not 0 <= start < stop <= len(dataset):
         raise ValueError("invalid test forecast interval")
@@ -194,11 +194,13 @@ def evaluate_policy(executor: OnlineExecutor, dataset, start: int, stop: int, ou
     decision_index, action_id = -1, name
     action_counts = Counter()
     began = perf_counter()
+    save_prediction_arrays = save_prediction_arrays and not compact_output
     with ExitStack() as stack:
-        if not compact_output:
+        if save_prediction_arrays:
             shape = (stop - start, dataset.horizon, dataset.num_targets)
             predictions = np.lib.format.open_memmap(output / "predictions.npy", mode="w+", dtype="float64", shape=shape)
             targets = np.lib.format.open_memmap(output / "targets.npy", mode="w+", dtype="float64", shape=shape)
+        if not compact_output:
             forecast_file = stack.enter_context((output / "forecasts.csv").open("w", encoding="utf-8", newline=""))
             decision_file = stack.enter_context((output / "decisions.jsonl").open("w", encoding="utf-8"))
             writer = csv.writer(forecast_file)
@@ -216,7 +218,7 @@ def evaluate_policy(executor: OnlineExecutor, dataset, start: int, stop: int, ou
                     record = {"decision_index": decision_index, **controller.last_decision, "action_id": action_id}
                     decision_file.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
             action_counts[action_id] += 1
-            if not compact_output:
+            if save_prediction_arrays:
                 predictions[offset] = prediction * target_std + target_mean
                 targets[offset] = target * target_std + target_mean
             error = prediction - target
@@ -233,7 +235,7 @@ def evaluate_policy(executor: OnlineExecutor, dataset, start: int, stop: int, ou
             executor._events.clear()
         executor.flush()  # Scores outstanding labels only; no decisions or training.
         executor._events.clear()
-    if not compact_output:
+    if save_prediction_arrays:
         predictions.flush()
         targets.flush()
     if controller.method.device.type == "cuda":

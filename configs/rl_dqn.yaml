@@ -22,6 +22,8 @@ collection:
   feature_window: 32
   error_window: 128
 rl:
+  action_space_mode: grid
+  lr_scales: [0.1, 0.3, 1.0, 3.0]
   episodes: 20
   validation_fraction: 0.2
   hidden_sizes: [128, 64]
@@ -29,13 +31,13 @@ rl:
   seed: 0
   gamma: 0.97
   learning_rate: 0.0001
-  buffer_size: null  # automatic: two complete training trajectories
+  buffer_size: null  # automatic: eight training trajectories
   batch_size: 64
   learning_starts: null  # automatic: one complete training trajectory
-  train_every: 1
-  target_update_every: 500
+  train_every: 4
+  tau: 0.005
   epsilon_start: 1.0
   epsilon_end: 0.05
-  exploration_fraction: 0.25  # fraction of the post-warmup interaction budget
+  exploration_fraction: 0.4  # fraction of the post-warmup interaction budget
   epsilon_decay_steps: null  # optional explicit override
   max_grad_norm: 1.0

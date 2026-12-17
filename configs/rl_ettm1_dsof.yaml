@@ -24,6 +24,8 @@ collection:
   feature_window: 32
   error_window: 128
 rl:
+  action_space_mode: catalog
+  lr_scales: [0.1, 0.3, 1.0, 3.0]
   episodes: 20
   validation_fraction: 0.0
   hidden_sizes:
@@ -36,8 +38,8 @@ rl:
   buffer_size: null
   batch_size: 64
   learning_starts: null
-  train_every: 1
-  target_update_every: 500
+  train_every: 4
+  tau: 0.005
   epsilon_start: 1.0
   epsilon_end: 0.05
   exploration_fraction: 0.25

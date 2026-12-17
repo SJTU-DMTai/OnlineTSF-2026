@@ -1,4 +1,4 @@
-"""Independent preparation, DQN training and saved-policy evaluation."""
+"""Independent preparation, RL training and saved-policy evaluation."""
 
 import argparse
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 
 from ..decision.preparation import prepare_experiment
-from .experiment import evaluate_dqn, train_dqn
+from .experiment import evaluate_rl, train_rl
 
 
 def main(argv=None):
@@ -22,8 +22,10 @@ def main(argv=None):
     evaluate = commands.add_parser("evaluate", help="evaluate a saved model, Native and Frozen on the test split")
     evaluate.add_argument("--data", type=Path, required=True)
     evaluate.add_argument("--model", type=Path, required=True)
-    evaluate.add_argument("--device", default="cpu", help="DQN inference device")
+    evaluate.add_argument("--device", default="cpu", help="RL inference device")
     evaluate.add_argument("--compact-output", action="store_true")
+    evaluate.add_argument("--skip-prediction-arrays", action="store_true",
+                          help="keep per-origin logs but omit predictions.npy and targets.npy")
     evaluate.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "prepare":
@@ -33,9 +35,10 @@ def main(argv=None):
         options = None
         if args.config is not None:
             options = yaml.safe_load(args.config.read_text(encoding="utf-8")).get("rl", {})
-        train_dqn(args.data, args.output, options)
+        train_rl(args.data, args.output, options)
     else:
-        evaluate_dqn(args.data, args.model, args.output, device=args.device, compact_output=args.compact_output)
+        evaluate_rl(args.data, args.model, args.output, device=args.device, compact_output=args.compact_output,
+                    save_prediction_arrays=not args.skip_prediction_arrays)
 
 
 if __name__ == "__main__":
