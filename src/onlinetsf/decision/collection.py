@@ -19,6 +19,7 @@ from .actions import positive_integer
 from .beam_search import _executor_device, _search_copy
 from .capabilities import UpdateCapabilities, UpdateUnit
 from .catalog import ActionCatalog
+from .features import FEATURE_SCHEMA_VERSION
 from .preparation import save_json
 from .profiling import SearchProfile
 from .rollout import RecordingPolicy, SequencePolicy, advance, load_sequence
@@ -139,17 +140,12 @@ def _merge_collection_options(prepared: dict, teacher: dict, config: dict | None
                               mode: str | None = None, anchor_epsilon=_UNSET,
                               workers: int | None = None) -> dict:
     options = copy.deepcopy(prepared["config"])
-    prepared_collection = prepared["config"].get("collection", {})
     options["search"] = {**teacher["search"],
                          "tail_policy": options.get("search", {}).get("tail_policy", "native")}
     if config is not None:
         for name in ("collection", "selectors", "evaluation"):
             if name in config:
                 options[name] = copy.deepcopy(config[name])
-        if "collection" in config:
-            for key in ("feature_window", "error_window"):
-                if key not in options["collection"] and key in prepared_collection:
-                    options["collection"][key] = prepared_collection[key]
         if "search" in config:
             merged_search = dict(options["search"])
             override = config["search"]
@@ -217,10 +213,6 @@ def _collect_from_expansions(data_directory: Path, oracle_directory: Path, outpu
         anchor_epsilon = float(anchor_epsilon)
     workers = search.get("workers", 1)
     positive_integer(workers, "search.workers")
-    prepared_collection = prepared["config"].get("collection", {})
-    if (collection.get("feature_window", prepared_collection.get("feature_window", 32)) != prepared_collection.get("feature_window", 32)
-            or collection.get("error_window", prepared_collection.get("error_window", 128)) != prepared_collection.get("error_window", 128)):
-        raise ValueError("feature windows must match the prepared snapshots; prepare again to change them")
     horizon = int(prepared["config"]["data"]["horizon"])
     first = max(teacher["start"], prepared["online_start"] + horizon)
     with np.load(expansions_path) as data:
@@ -429,6 +421,8 @@ def collect_experiment(data_directory: Path, oracle_directory: Path, output: Pat
     prepared = json.loads((data_directory / "manifest.json").read_text(encoding="utf-8"))
     if prepared["status"] != "complete" or prepared.get("kind") != "prepared":
         raise ValueError("prepare snapshots before collecting teacher labels")
+    if prepared["schema_version"] != FEATURE_SCHEMA_VERSION:
+        raise ValueError("prepare new snapshots with multiscale state features")
     capabilities = UpdateCapabilities(tuple(UpdateUnit(**row) for row in prepared["capabilities"]))
     catalog = ActionCatalog.from_dict(prepared["catalog"], capabilities)
     teacher, policy = load_sequence(oracle_directory, catalog)
@@ -464,9 +458,6 @@ def collect_experiment(data_directory: Path, oracle_directory: Path, output: Pat
         raise ValueError("tail_policy must be native or optimal_suffix")
     workers = search.get("workers", 1)
     positive_integer(workers, "search.workers")
-    if (collection.get("feature_window", 32) != executor.method.features.feature_window
-            or collection.get("error_window", 128) != executor.method.features.error_window):
-        raise ValueError("feature windows must match the prepared snapshots; prepare again to change them")
     dataset = torch.load(data_directory / "online_start.pt", weights_only=False)["dataset"]
     load_seconds = perf_counter() - load_began if profile else 0.
     stride = teacher["search"]["k"][-1]

@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..decision.capabilities import UpdateCapabilities
-from .action_space import DEFAULT_LR_SCALES
+from .action_space import DEFAULT_LR_SCALES, FSNET_MEMORIES
 from .common import RLConfig, ReplayAgent, state_tower
 
 
@@ -41,7 +41,7 @@ class SACConfig(RLConfig):
 
 class HybridActor(nn.Module):
     def __init__(self, observation_size: int, capabilities: UpdateCapabilities, hidden_sizes, *,
-                 lr_scales=DEFAULT_LR_SCALES):
+                 lr_scales=DEFAULT_LR_SCALES, fsnet_memory_always_on=False):
         super().__init__()
         self.lr_bounds = (min(lr_scales), max(lr_scales))
         log_low, log_high = map(math.log, self.lr_bounds)
@@ -49,15 +49,19 @@ class HybridActor(nn.Module):
         self.rate_center = (log_low + log_high) / 2
         self.rate_radius = (log_high - log_low) / 2
         self.unit_count = len(capabilities.units)
+        self.fsnet_memory_always_on = fsnet_memory_always_on and FSNET_MEMORIES <= capabilities.unit_names
+        free = [i for i, unit in enumerate(capabilities.units)
+                if not self.fsnet_memory_always_on or unit.name not in FSNET_MEMORIES]
+        self.register_buffer("free_indices", torch.tensor(free, dtype=torch.long), persistent=False)
         indices = [i for i, unit in enumerate(capabilities.units) if unit.has_learning_rate]
         self.register_buffer("rate_indices", torch.tensor(indices, dtype=torch.long))
         self.state = state_tower(observation_size, hidden_sizes)
-        self.gate = nn.Linear(hidden_sizes[-1], 2 * self.unit_count)
+        self.gate = nn.Linear(hidden_sizes[-1], 2 * len(free))
         self.rate = nn.Linear(hidden_sizes[-1], 2 * len(indices)) if indices else None
 
     def forward(self, observations, *, deterministic=False, generator=None):
         hidden = self.state(observations)
-        logits = self.gate(hidden).reshape(-1, self.unit_count, 2)
+        logits = self.gate(hidden).reshape(-1, self.free_indices.numel(), 2)
         log_probs = logits.log_softmax(dim=-1)
         probs = log_probs.exp()
         enabled = probs[..., 1]
@@ -69,6 +73,11 @@ class HybridActor(nn.Module):
             gumbel = -torch.empty_like(logits).exponential_(generator=generator).clamp_min(1e-20).log()
             soft = (logits + gumbel).softmax(dim=-1)[..., 1]
             mask = (soft >= 0.5).to(hidden.dtype) + (soft - soft.detach())
+        if self.fsnet_memory_always_on:
+            # Fixed gates contribute no entropy. Replay and critics see the full action.
+            full = hidden.new_ones((len(hidden), self.unit_count))
+            mask = full.index_copy(1, self.free_indices, mask)
+            enabled = full.index_copy(1, self.free_indices, enabled)
         if self.rate is None:
             return mask, entropy_d, torch.zeros_like(entropy_d), enabled
 
@@ -96,7 +105,6 @@ class HybridActor(nn.Module):
 class Critic(nn.Module):
     def __init__(self, observation_size, action_size, hidden_sizes):
         super().__init__()
-        self.norm = nn.LayerNorm(observation_size)
         layers = []
         width = observation_size + action_size
         for size in hidden_sizes:
@@ -105,7 +113,7 @@ class Critic(nn.Module):
         self.mlp = nn.Sequential(*layers, nn.Linear(width, 1))
 
     def forward(self, state, action):
-        return self.mlp(torch.cat((self.norm(state), action), dim=1)).squeeze(1)
+        return self.mlp(torch.cat((state, action), dim=1)).squeeze(1)
 
 
 class TwinCritic(nn.Module):
@@ -126,7 +134,8 @@ class HybridSACAgent(ReplayAgent):
         with torch.random.fork_rng():
             torch.manual_seed(config.seed)
             self.actor = HybridActor(observation_size, capabilities, config.hidden_sizes,
-                                     lr_scales=config.lr_scales).to(self.device)
+                                     lr_scales=config.lr_scales,
+                                     fsnet_memory_always_on=config.fsnet_memory_always_on).to(self.device)
             self.network = TwinCritic(observation_size, groups + rates, config.hidden_sizes).to(self.device)
         self.target = deepcopy(self.network).eval().requires_grad_(False)
         self.generator = torch.Generator(device=self.device).manual_seed(config.seed)
@@ -139,7 +148,7 @@ class HybridSACAgent(ReplayAgent):
         self.alpha_optimizer = torch.optim.Adam(temperatures, lr=config.alpha_learning_rate)
         self.target_entropy_d = config.target_entropy_d
         if self.target_entropy_d is None:
-            self.target_entropy_d = 0.5 * groups * math.log(2)
+            self.target_entropy_d = 0.5 * self.actor.free_indices.numel() * math.log(2)
         self.target_entropy_c = -rates if config.target_entropy_c is None else config.target_entropy_c
         self.rate_count = rates
 

@@ -1,119 +1,190 @@
-"""Bounded causal state statistics, maintained on every arrived feedback."""
+"""Causal multiscale concept shifts and prediction feedback at a forecast origin."""
 
 from collections import deque
 
 import numpy as np
 import torch
 
+from ..online import MethodFeedback
 from .actions import positive_integer
 
 
-DATA_FEATURES = ("channel_shift_fraction", "volatility_ratio", "autocorrelation_shift",
-                 "normalized_mean_shift", "trend_shift", "cross_correlation_shift")
-FEEDBACK_FEATURES = ("recent_mae", "error_ratio", "residual_bias_ratio",
-                     "error_volatility", "tail_error_ratio", "first_step_mae", "residual_autocorrelation")
+FEATURE_SCHEMA_VERSION = 7
+DAILY_PERIODS = {"etth1": 24, "etth2": 24, "ettm1": 96, "ettm2": 96, "weather": 144, "traffic": 24}
+FEEDBACK_FEATURES = ("recent_mae", "relative_mae", "bias_persistence", "error_trend", "residual_autocorrelation")
+# Observations are standardized using the offline prefix. Limit each channel's
+# contribution before averaging, especially for flat reference windows.
+SCALE_FLOOR = 1e-4
+ERROR_FLOOR = 1e-8
+RATIO_LIMIT = 10.0
 
 
-def channel_correlation(left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Pearson correlations per channel, with constant channels marked invalid."""
-    left, right = left - left.mean(0), right - right.mean(0)
-    denominator = np.sqrt((left * left).sum(0) * (right * right).sum(0))
+def transform_features(values: np.ndarray) -> np.ndarray:
+    """Compress large shifts while retaining the sign of the EMA gap."""
+    return np.sign(values) * np.log1p(np.abs(values))
+
+
+def spectral_shift(residuals: np.ndarray) -> float | None:
+    """Mean total variation of positive-frequency power, excluding silent channels."""
+    width = residuals.shape[1]
+    hann = np.hanning(width + 1)[:-1]
+    spectrum = np.fft.rfft(residuals * hann[None, :, None], axis=1)[:, 1:]
+    power = np.abs(spectrum) ** 2
+    energy = power.sum(axis=1)
+    valid = (energy > (width * 1e-8) ** 2).all(axis=0)
+    if not valid.any():
+        return None
+    normalized = power[:, :, valid] / energy[:, None, valid]
+    return float(0.5 * np.abs(normalized[1] - normalized[0]).sum(axis=0).mean())
+
+
+def correlation_shift(centered: np.ndarray, std: np.ndarray) -> float | None:
+    valid = (std > 1e-10).all(axis=0)
+    if valid.sum() < 2:
+        return None
+    z = centered[:, :, valid] / std[:, None, valid]
+    correlations = z.transpose(0, 2, 1) @ z / z.shape[1]
+    pairs = np.triu_indices(z.shape[2], k=1)
+    return float(np.abs(correlations[1] - correlations[0])[pairs].mean())
+
+
+def residual_autocorrelation(residuals: np.ndarray) -> float | None:
+    left, right = residuals[:-1], residuals[1:]
+    left = left - left.mean(axis=0)
+    right = right - right.mean(axis=0)
+    denominator = np.linalg.norm(left, axis=0) * np.linalg.norm(right, axis=0)
     valid = denominator > 1e-12
-    return np.divide((left * right).sum(0), denominator,
-                     out=np.zeros_like(denominator), where=valid), valid
+    if not valid.any():
+        return None
+    return float(np.abs((left * right).sum(axis=0)[valid] / denominator[valid]).mean())
 
 
 class StateFeatures:
-    def __init__(self, feature_window: int = 32, error_window: int = 128) -> None:
-        positive_integer(feature_window, "feature_window")
-        positive_integer(error_window, "error_window")
-        if feature_window < 3 or error_window < feature_window:
-            raise ValueError("require 3 <= feature_window <= error_window")
-        self.feature_window, self.error_window = feature_window, error_window
-        self.values = deque(maxlen=2 * feature_window)
-        self.errors = deque(maxlen=error_window)
-        self.channel_biases = deque(maxlen=feature_window)
-        self.first_step_residuals = deque(maxlen=feature_window)
-        self.expert_errors = deque(maxlen=feature_window)
-        self.partial: dict[int, tuple[torch.Tensor, torch.Tensor, int]] = {}
+    """Keep bounded observation, complete-MAE and first-step feedback histories."""
+
+    def __init__(self, horizon: int, period: int) -> None:
+        positive_integer(horizon, "horizon")
+        positive_integer(period, "period")
+        self.horizon = horizon
+        self.period = period
+        self.long_window = 4 * period
+        self.residual_window = max(2 * horizon, period)
+        self.fast_span = max(1, horizon / 4)
+        scales = {
+            "level_shift": (horizon, period, self.long_window),
+            "slope_shift": (period, self.long_window),
+            "amplitude_shift": (horizon, period),
+            "spectral_shift": (self.long_window,),
+            "correlation_shift": (max(48, period), self.long_window),
+        }
+        self.windows = {}
+        self.names = []
+        for feature, widths in scales.items():
+            for width in dict.fromkeys(widths):
+                self.windows.setdefault(width, set()).add(feature)
+                self.names.append(f"{feature}_{width}")
+        self.names.extend(FEEDBACK_FEATURES)
+        self.values = deque(maxlen=2 * max(self.windows))
+        self.errors = deque(maxlen=max(horizon, self.long_window))
+        self.first_step_residuals = deque(maxlen=self.residual_window)
+        self.first_step_errors = deque(maxlen=self.long_window)
+        self.fast_ema = self.slow_ema = None
+        self.partial: dict[int, tuple[float, int]] = {}
+
+    @classmethod
+    def for_dataset(cls, dataset, name: str, start: int):
+        """Seed through the penultimate input row. The first step adds the last row."""
+        period = DAILY_PERIODS.get(name.lower(), dataset.context_length)
+        features = cls(dataset.horizon, period)
+        end = start + dataset.context_length - 1
+        history = dataset.decision_values[max(0, end - features.values.maxlen):end]
+        features.values.extend(history.copy())
+        return features
 
     def on_observation(self, context) -> None:
-        values = np.asarray(torch.as_tensor(context).detach().cpu(), dtype=np.float64)
-        if not self.values:
-            self.values.extend(row.copy() for row in values[-2 * self.feature_window:])
-        else:
-            self.values.append(values[-1].copy())
+        rows = context[-1:] if self.values else context[-self.values.maxlen:]
+        if isinstance(rows, torch.Tensor):
+            rows = rows.detach().cpu().numpy()
+        self.values.extend(np.array(rows, dtype=np.float64, copy=True))
 
-    def observe(self, prepared) -> None:
-        feedback = prepared.feedback
+    def observe(self, feedback: MethodFeedback) -> None:
+        """Count each issued window once and its first step as soon as it arrives."""
         mask = feedback.observed_mask.cpu()
-        error = (feedback.prediction.cpu().double() - feedback.target.cpu().double()).masked_fill(~mask, 0)
+        error = feedback.prediction.cpu().double() - feedback.target.cpu().double()
         if mask[0].all():
-            self.first_step_residuals.append(error[0].numpy().copy())
-        absolute, signed, count = self.partial.pop(
-            feedback.index, (torch.zeros(error.shape[1], dtype=torch.float64),
-                             torch.zeros(error.shape[1], dtype=torch.float64), 0))
-        absolute += error.abs().sum(dim=0)
-        signed += error.sum(dim=0)
-        count += int(mask.sum())
-        if count == error.numel():
-            self.errors.append(absolute.sum().item() / count)
-            self.channel_biases.append((signed / error.shape[0]).numpy())
-        else:
-            self.partial[feedback.index] = absolute, signed, count
-        if prepared.expert_predictions is not None:
-            time, variable = prepared.expert_predictions
-            self.expert_errors.append(((time.double() - feedback.target.double()).abs().mean().item(),
-                                       (variable.double() - feedback.target.double()).abs().mean().item()))
+            residual = error[0].numpy().copy()
+            self.first_step_residuals.append(residual)
+            mae = float(np.abs(residual).mean())
+            self.first_step_errors.append(mae)
+            if self.fast_ema is None:
+                self.fast_ema = self.slow_ema = mae
+            else:
+                self.fast_ema += 2 / (self.fast_span + 1) * (mae - self.fast_ema)
+                self.slow_ema += 2 / (self.horizon + 1) * (mae - self.slow_ema)
 
-    def snapshot(self, method) -> dict[str, float | None]:
-        result = dict.fromkeys((*DATA_FEATURES, *FEEDBACK_FEATURES))
-        width = self.feature_window
-        if len(self.values) >= 2 * width:
-            values = np.asarray(self.values)
-            previous, recent = values[:width], values[width:]
-            std = previous.std(axis=0)
-            result["channel_shift_fraction"] = float(np.mean(np.abs(recent.mean(0) - previous.mean(0)) > std + 1e-6))
-            result["volatility_ratio"] = float(recent.std(0).mean() / max(std.mean(), 1e-10))
-            result["normalized_mean_shift"] = float((np.abs(recent.mean(0) - previous.mean(0))
-                                                      / np.maximum(std, 1e-6)).mean())
-            time = np.arange(width, dtype=float) - (width - 1) / 2
-            slope_change = time @ (recent - previous) / (time @ time)
-            result["trend_shift"] = float((np.abs(slope_change) * (width - 1) / np.maximum(std, 1e-6)).mean())
-            correlations, valid_channels = [], []
-            for segment in (previous, recent):
-                correlation, valid = channel_correlation(segment[:-1], segment[1:])
-                correlations.append(correlation)
-                valid_channels.append(valid)
-            valid = valid_channels[0] & valid_channels[1]
-            result["autocorrelation_shift"] = float(np.abs(correlations[0][valid] - correlations[1][valid]).mean()) if valid.any() else None
-            # Compare each off-diagonal pair only when both windows have variance.
-            valid = (previous.std(0) > 1e-12) & (recent.std(0) > 1e-12)
-            channels = np.flatnonzero(valid)
-            if len(channels) > 1:
-                previous_z = (previous[:, channels] - previous[:, channels].mean(0)) / previous[:, channels].std(0)
-                recent_z = (recent[:, channels] - recent[:, channels].mean(0)) / recent[:, channels].std(0)
-                difference = (recent_z.T @ recent_z - previous_z.T @ previous_z) / width
-                result["cross_correlation_shift"] = float(np.abs(difference[np.triu_indices(len(channels), 1)]).mean())
-        if self.errors:
-            short = list(self.errors)[-width:]
-            result["recent_mae"] = float(np.mean(short))
-            result["error_ratio"] = float(np.mean(short) / max(np.mean(self.errors), 1e-10))
-            result["residual_bias_ratio"] = min(1., float(np.abs(np.mean(self.channel_biases, axis=0)).mean()
-                                                         / (np.mean(short) + 1e-10)))
-            result["error_volatility"] = float(np.std(short) / max(np.mean(short), 1e-10))
-            result["tail_error_ratio"] = float(np.quantile(short, .9) / max(np.mean(short), 1e-10))
-        if self.first_step_residuals:
+        absolute, count = self.partial.pop(feedback.index, (0.0, 0))
+        observed = error[mask]
+        absolute += observed.abs().sum().item()
+        count += observed.numel()
+        if count == error.numel():
+            self.errors.append(absolute / count)
+        else:
+            self.partial[feedback.index] = absolute, count
+
+    def concept_shifts(self, result: dict) -> None:
+        values = np.asarray(self.values)
+        for width, features in self.windows.items():
+            if len(values) < 2 * width:
+                continue
+            windows = values[-2 * width:].reshape(2, width, -1)
+            means = windows.mean(axis=1)
+            centered = windows - means[:, None, :]
+            std = np.sqrt(np.mean(centered ** 2, axis=1))
+            scale = np.maximum(std[0], SCALE_FLOOR)
+            if "level_shift" in features:
+                shift = np.abs(means[1] - means[0]) / scale
+                result[f"level_shift_{width}"] = float(np.minimum(shift, RATIO_LIMIT).mean())
+            if "correlation_shift" in features:
+                result[f"correlation_shift_{width}"] = correlation_shift(centered, std)
+            if width < 2 or features == {"correlation_shift"}:
+                continue
+
+            time = np.arange(width) - (width - 1) / 2
+            slopes = np.einsum("i,qij->qj", time, centered) / (time @ time)
+            if "slope_shift" in features:
+                shift = (width - 1) * np.abs(slopes[1] - slopes[0]) / scale
+                result[f"slope_shift_{width}"] = float(np.minimum(shift, RATIO_LIMIT).mean())
+            residuals = centered - time[None, :, None] * slopes[:, None, :]
+            if "amplitude_shift" in features and width >= 3:
+                amplitude = np.maximum(residuals.std(axis=1), SCALE_FLOOR)
+                shift = np.abs(np.log(amplitude[1]) - np.log(amplitude[0]))
+                result[f"amplitude_shift_{width}"] = float(np.minimum(shift, np.log(100.)).mean())
+            if "spectral_shift" in features:
+                result[f"spectral_shift_{width}"] = spectral_shift(residuals)
+
+    def snapshot(self) -> dict[str, float | None]:
+        result = dict.fromkeys(self.names)
+        self.concept_shifts(result)
+        if len(self.errors) >= self.horizon:
+            errors = np.asarray(self.errors)
+            recent_mae = float(errors[-self.horizon:].mean())
+            result["recent_mae"] = recent_mae
+            if len(errors) >= self.long_window:
+                baseline = errors[-self.long_window:].mean()
+                # All-zero windows have no increase relative to their baseline.
+                ratio = recent_mae / max(baseline, ERROR_FLOOR) if max(recent_mae, baseline) > ERROR_FLOOR else 1.0
+                result["relative_mae"] = float(min(ratio, RATIO_LIMIT))
+        if len(self.first_step_residuals) >= self.horizon:
             residuals = np.asarray(self.first_step_residuals)
-            result["first_step_mae"] = float(np.abs(residuals).mean())
-            if len(residuals) >= 3:
-                correlation, valid = channel_correlation(residuals[:-1], residuals[1:])
-                result["residual_autocorrelation"] = float(np.abs(correlation[valid]).mean()) if valid.any() else None
-        result.update(method.adaptation_features())
-        if "expert_relative_gap" in method.adaptation_feature_names:
-            gap = None
-            if self.expert_errors:
-                time, variable = np.mean(self.expert_errors, axis=0)
-                gap = float((time - variable) / max(time + variable, 1e-10))
-            result["expert_relative_gap"] = gap
+            recent = residuals[-self.horizon:]
+            magnitude = np.abs(recent).sum(axis=0)
+            bias = np.abs(recent.sum(axis=0)) / np.maximum(magnitude, self.horizon * ERROR_FLOOR)
+            result["bias_persistence"] = float(bias.mean())
+            if len(residuals) == self.residual_window:
+                result["residual_autocorrelation"] = residual_autocorrelation(residuals)
+        if len(self.first_step_errors) == self.long_window:
+            baseline = np.mean(self.first_step_errors)
+            # A stale slow EMA can outlive an entirely error-free reference window.
+            trend = (self.fast_ema - self.slow_ema) / baseline if baseline > ERROR_FLOOR else 0.0
+            result["error_trend"] = float(np.clip(trend, -RATIO_LIMIT, RATIO_LIMIT))
         return result

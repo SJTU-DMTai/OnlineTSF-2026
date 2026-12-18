@@ -2,14 +2,30 @@
 
 import numpy as np
 
-from .feature_selection import purged_time_splits, select_state_features
 from .selector import ActionSelector, soft_targets
 
 
+def purged_time_splits(origins: np.ndarray, label_ends: np.ndarray, n_splits: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Both clocks use window origins; label_ends are exclusive target bounds."""
+    from sklearn.model_selection import TimeSeriesSplit
+
+    origins, label_ends = np.asarray(origins), np.asarray(label_ends)
+    if (origins.ndim != 1 or label_ends.shape != origins.shape or not np.isfinite(origins).all()
+            or not np.isfinite(label_ends).all() or np.any(np.diff(origins) <= 0)
+            or np.any(label_ends <= origins)):
+        raise ValueError("time splits require increasing origins and later finite label ends")
+    folds = []
+    for train, validation in TimeSeriesSplit(n_splits=n_splits).split(origins):
+        train = train[label_ends[train] <= origins[validation[0]]]
+        if len(train) < 2:
+            raise ValueError("too few historical states after label purging; collect more widely spaced states or reduce cv_splits")
+        folds.append((train, validation))
+    return folds
+
+
 def select_temperature(selector: ActionSelector, states: np.ndarray, maes: np.ndarray,
-                       gains: np.ndarray, origins: np.ndarray, label_ends: np.ndarray, *,
-                       temperatures=(.01, .02, .05, .1, .2), cv_splits: int = 3,
-                       feature_selection: dict | None = None) -> dict:
+                       origins: np.ndarray, label_ends: np.ndarray, *,
+                       temperatures=(.01, .02, .05, .1, .2), cv_splits: int = 3) -> dict:
     """Choose by held-out action MAE, then refit on all historical states.
 
     Cross-entropies at different temperatures are not comparable selection scores.
@@ -24,29 +40,20 @@ def select_temperature(selector: ActionSelector, states: np.ndarray, maes: np.nd
     folds = purged_time_splits(origins, label_ends, cv_splits)
     report = {"method": "purged_forward_mae", "selection_metric": "mean_selected_mae",
               "tie_break": "larger_temperature", "folds": [], "candidates": []}
-    fold_features = []
     for train, validation in folds:
-        names = selector.features
-        if feature_selection is not None:
-            selection = select_state_features(states[train], gains[train], names, selector.catalog.ids,
-                                              selector.catalog.native_indices, **feature_selection)
-            names = selection["selected_features"]
-        indices = np.asarray([selector.features.index(name) for name in names], dtype=int)
-        fold_features.append((names, indices))
         report["folds"].append({"train_origins": origins[train].tolist(),
                                 "validation_origins": origins[validation].tolist(),
-                                "train_label_end_max": int(label_ends[train].max()), "features": names})
+                                "train_label_end_max": int(label_ends[train].max())})
     for temperature in sorted(temperatures):
         total_mae = total_regret = 0.
         total_states = 0
         fold_scores = []
-        for (train, validation), (names, indices) in zip(folds, fold_features):
-            candidate = ActionSelector(selector.catalog, names, "classification", selector.estimator,
+        for train, validation in folds:
+            candidate = ActionSelector(selector.catalog, selector.features, "classification", selector.estimator,
                                        parameters=selector.parameters, seed=selector.seed,
-                                       feature_window=selector.feature_window, error_window=selector.error_window,
                                        temperature=temperature)
-            candidate.fit(states[train][:, indices], maes[train])
-            selected, _ = candidate.select(states[validation][:, indices])
+            candidate.fit(states[train], maes[train])
+            selected, _ = candidate.select(states[validation])
             actual = maes[validation, selected]
             regret = actual - maes[validation].min(axis=1)
             total_mae += actual.sum()

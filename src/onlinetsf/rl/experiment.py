@@ -13,12 +13,12 @@ import torch
 from ..decision.actions import UpdateAction
 from ..decision.catalog import ActionCatalog
 from ..decision.preparation import load_interval, save_json
-from ..decision.rollout import restore_rng, rng_state
-from .action_space import build_grid, encode_actions
+from ..decision.rollout import advance, restore_rng, rng_state
+from .action_space import FSNET_MEMORIES, build_grid, encode_actions, with_fsnet_memories
 from .common import RLConfig, ReplayAgent
 from .dqn import DQNAgent, DQNConfig
 from .environment import OnlineEnvironment
-from .policy import REWARD, DQNPolicy, HybridSACPolicy, RLPolicy, StateEncoder
+from .policy import REWARD, DQNPolicy, HybridSACPolicy, RLPolicy
 from .sac import HybridSACAgent, SACConfig
 
 
@@ -104,17 +104,30 @@ def train_rl(data_directory: Path, output: Path, options: dict | None = None):
         raise ValueError("RL training interval needs at least two complete forecast windows")
     _, source, dataset, start, stop, state = load_interval(data_directory, split="history",
                                                          end_row=validation_start)
+    # The first policy decision already sees feedback due at that origin.
+    features = source.method.features
+    delay = source.feedback_delay
+    first_delay = delay if isinstance(delay, int) else delay[0]
+    warmup = max(horizon + features.errors.maxlen, first_delay + features.residual_window) - 1
+    # Short streams still need two origins to form a real transition.
+    if stop - start < warmup + 2:
+        warmup = 0
+    if warmup:
+        _, state = advance(source, dataset, start, start + warmup,
+                           source.method.capabilities.native_action(), state)
+        start += warmup
     catalog = ActionCatalog.from_dict(prepared["catalog"], source.method.capabilities)
     if algorithm == "dqn" and config.action_space_mode == "grid":
         catalog = build_grid(catalog.method, catalog.capabilities, config.lr_scales)
+    if catalog.method == "fsnet" and config.fsnet_memory_always_on:
+        catalog = with_fsnet_memories(catalog)
     feature_names = prepared["feature_names"]
-    encoder = StateEncoder(catalog, feature_names)
     episode_steps = stop - start - 1
     if algorithm == "dqn":
         encodings = encode_actions(catalog, config.lr_scales)
-        agent = DQNAgent(len(encoder.names), encodings, config, episode_steps=episode_steps)
+        agent = DQNAgent(len(feature_names), encodings, config, episode_steps=episode_steps)
     else:
-        agent = HybridSACAgent(len(encoder.names), catalog.capabilities, config, episode_steps=episode_steps)
+        agent = HybridSACAgent(len(feature_names), catalog.capabilities, config, episode_steps=episode_steps)
     training = OnlineEnvironment(source, dataset, start, stop, state)
     validation = None
     val_start = val_stop = None
@@ -128,18 +141,19 @@ def train_rl(data_directory: Path, output: Path, options: dict | None = None):
         "prepared_data": str(data_directory.resolve()),
         "prepared_sha256": hashlib.sha256((data_directory / "manifest.json").read_bytes()).hexdigest(),
         "config": asdict(config), "catalog": catalog.to_dict(), "feature_names": feature_names,
-        "observation_names": encoder.names, "model_file": "model.pt",
+        "observation_names": feature_names, "model_file": "model.pt",
         "train_rewards_file": "train_rewards.csv",
         "td_debug_file": "td_debug.csv",
         "validation_steps_file": "validation_steps.csv",
         "reward_metric_scale": "offline-standardized MAE",
-        "train_target_rows": [offline_end, validation_start],
+        "train_target_rows": [offline_end + warmup, validation_start],
         "validation_target_rows": [validation_start, history_end] if validation is not None else None,
         "train_origins": [start, stop],
         "validation_origins": [val_start, val_stop] if validation is not None else None,
         "selection": "best_validation_mae" if validation is not None else "final_episode",
         "selected_episode": None, "best_episode": None, "best_validation_mae": None,
         "training_schedule": {
+            "native_warmup_origins": warmup,
             "episode_steps": episode_steps, "origins_per_episode": stop - start, "total_steps": agent.total_steps,
             "buffer_size": agent.buffer.capacity, "learning_starts": agent.learning_starts,
         },
@@ -151,7 +165,7 @@ def train_rl(data_directory: Path, output: Path, options: dict | None = None):
     else:
         manifest.update(target_entropy_d=agent.target_entropy_d, target_entropy_c=agent.target_entropy_c)
     save_json(output / "manifest.json", manifest)
-    print(f"{algorithm} episode_steps={episode_steps} total_steps={agent.total_steps} "
+    print(f"{algorithm} native_warmup_origins={warmup} episode_steps={episode_steps} total_steps={agent.total_steps} "
           f"buffer_size={agent.buffer.capacity} learning_starts={agent.learning_starts} "
           f"selection={manifest['selection']}", flush=True)
     best = np.inf
@@ -245,10 +259,12 @@ def evaluate_rl(data_directory: Path, model_path: Path, output: Path, *, device:
     catalog = ActionCatalog.from_dict(prepared["catalog"], source.method.capabilities)
     if catalog.method != policy.catalog.method or catalog.capabilities != policy.catalog.capabilities:
         raise ValueError("test update capabilities differ from the saved policy")
+    if catalog.method == "fsnet" and all(FSNET_MEMORIES <= a.units for a in policy.catalog.actions):
+        catalog = with_fsnet_memories(catalog)
     if (policy.algorithm == "dqn" and policy.action_space_mode == "catalog"
             and catalog.to_dict() != policy.catalog.to_dict()):
         raise ValueError("test action catalog differs from the saved DQN model")
-    if set(policy.feature_names) - set(prepared["feature_names"]):
+    if policy.feature_names != prepared["feature_names"]:
         raise ValueError("test snapshots do not provide the saved policy state features")
     output.mkdir(parents=True, exist_ok=False)
     save_prediction_arrays = save_prediction_arrays and not compact_output

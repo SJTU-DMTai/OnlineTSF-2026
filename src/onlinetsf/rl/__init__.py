@@ -3,10 +3,10 @@
 from .action_space import build_grid, decode_action, encode_actions
 from .common import ReplayBuffer
 from .dqn import DQNAgent, DQNConfig, QNetwork
-from .policy import DQNPolicy, HybridSACPolicy, StateEncoder
+from .policy import DQNPolicy, HybridSACPolicy
 from .sac import HybridSACAgent, SACConfig
 
 __all__ = [
-    "build_grid", "decode_action", "encode_actions", "ReplayBuffer", "StateEncoder",
+    "build_grid", "decode_action", "encode_actions", "ReplayBuffer",
     "DQNAgent", "DQNConfig", "QNetwork", "DQNPolicy", "HybridSACAgent", "SACConfig", "HybridSACPolicy",
 ]

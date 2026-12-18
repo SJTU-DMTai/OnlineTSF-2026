@@ -11,6 +11,7 @@ import yaml
 
 from .experiment import train_experiment, evaluate_experiment, write_action_usage
 from .model_specs import expand_model_specs
+from .features import FEATURE_SCHEMA_VERSION
 from .preparation import save_json
 from .selector import resolve_ema_beta
 
@@ -48,6 +49,8 @@ def run_suite(config_path: Path, output: Path, *, devices: list[str] | None = No
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
         if manifest["status"] != "complete" or manifest.get("kind") != "collection":
             raise ValueError(f"incomplete collection: {directory}")
+        if manifest["schema_version"] != FEATURE_SCHEMA_VERSION:
+            raise ValueError("recollect training data with multiscale state features")
         with np.load(directory / "training.npz") as data:
             needed = {"states", "maes", "advantages", "origins", "label_ends"}
             missing = needed - set(data.files)

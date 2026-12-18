@@ -18,10 +18,8 @@ split:
   offline_fraction: 0.2
   train_end_fraction: 0.4
   test_end_fraction: 1.0
-collection:
-  feature_window: 32
-  error_window: 128
 rl:
+  fsnet_memory_always_on: true
   action_space_mode: grid
   lr_scales: [0.1, 0.3, 1.0, 3.0]
   episodes: 20

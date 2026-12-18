@@ -126,9 +126,9 @@ def run_forecast(config: dict[str, Any]) -> OnlineRun:
             selector = ActionSelector.load(decision["selector"])
             if selector.catalog.method != config["method"]["name"]:
                 raise ValueError("selector method differs from the forecasting method")
-            features = StateFeatures(selector.feature_window, selector.error_window)
-            if hasattr(method, "configure_feature_history"):
-                method.configure_feature_history(features.feature_window, features.error_window)
+            features = StateFeatures.for_dataset(dataset, data["name"], online_start)
+            if features.names != selector.features:
+                raise ValueError("selector features differ from the forecast horizon or sampling period")
             method = UpdateController(method, SelectorPolicy(selector, ema_beta=decision.get("ema_beta")), features=features)
         else:
             method = UpdateController(method, UpdateAction.from_dict(decision["action"]))

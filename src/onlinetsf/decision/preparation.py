@@ -15,7 +15,7 @@ from ..factory import build_backbone, build_method
 from ..online import OnlineExecutor
 from .actions import UpdateAction, positive_integer
 from .catalog import ActionCatalog
-from .features import DATA_FEATURES, FEEDBACK_FEATURES, StateFeatures
+from .features import FEATURE_SCHEMA_VERSION, StateFeatures
 from .rollout import advance, rng_state
 from .runtime import UpdateController
 
@@ -79,17 +79,15 @@ def prepare_experiment(config: dict, base: Path, output: Path) -> None:
                     "online": {"device": str(device)}}
     method = build_method(model_config, build_backbone(model_config, dataset.num_features,
                                                       dataset.num_targets, dataset.target_indices))
-    features = StateFeatures(collection.get("feature_window", 32), collection.get("error_window", 128))
-    if hasattr(method, "configure_feature_history"):
-        method.configure_feature_history(features.feature_window, features.error_window)
+    features = StateFeatures.for_dataset(dataset, data["name"], offline_end - dataset.context_length)
     controller = UpdateController(method, UpdateAction(), features=features)
     catalog = ActionCatalog.load(base / config["actions"], profile["method"]["name"], controller.capabilities)
     output.mkdir(parents=True, exist_ok=False)
-    manifest = {"status": "preparing", "schema_version": 5, "kind": "prepared", "config": config,
+    manifest = {"status": "preparing", "schema_version": FEATURE_SCHEMA_VERSION, "kind": "prepared", "config": config,
                 "forecast_config": model_config, "catalog": catalog.to_dict(),
                 "data_sha256": hashlib.sha256(Path(data["path"]).read_bytes()).hexdigest(),
                 "capabilities": [asdict(unit) for unit in catalog.capabilities.units],
-                "feature_names": list((*DATA_FEATURES, *FEEDBACK_FEATURES, *method.adaptation_feature_names)),
+                "feature_names": features.names, "period": features.period,
                 "offline_end": offline_end, "train_end": train_end, "test_end": test_end,
                 "online_start": offline_end - dataset.context_length,
                 "test_start": train_end - dataset.context_length,
@@ -127,6 +125,8 @@ def load_interval(directory: Path, *, split: str = "test", start_row: int | None
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     if manifest["status"] != "complete" or manifest.get("kind") != "prepared":
         raise ValueError("prepare the forecasting snapshots before searching")
+    if manifest["schema_version"] != FEATURE_SCHEMA_VERSION:
+        raise ValueError("prepare new snapshots with multiscale state features")
     if split not in {"history", "test", "online"}:
         raise ValueError("split must be history, test or online")
     first = manifest["train_end"] if split == "test" else manifest["offline_end"]

@@ -35,8 +35,6 @@ for method in ("fsnet", "onenet", "dsof"):
         config["forecast"]["device"] = "cuda:0"
         config["actions"] = str((config_dir / config["actions"]).resolve())
         config["split"] = {"offline_fraction": .2, "train_end_fraction": .4, "test_end_fraction": 1.0}
-        config["collection"] = {name: supervised["collection"][name]
-                                for name in ("feature_window", "error_window")}
         config["rl"] = copy.deepcopy(base["rl"])
         config["rl"].update(hidden_sizes=hidden_sizes, validation_fraction=.2, device="cuda:0")
         path = output / "configs" / f"{method}_{architecture}.yaml"

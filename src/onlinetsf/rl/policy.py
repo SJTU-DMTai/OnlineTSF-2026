@@ -1,4 +1,4 @@
-"""Causal observations, update history and portable inference artifacts."""
+"""Causal multiscale observations and portable inference artifacts."""
 
 from dataclasses import asdict
 from pathlib import Path
@@ -8,88 +8,47 @@ import torch
 
 from ..decision.capabilities import UpdateCapabilities, UpdateUnit
 from ..decision.catalog import ActionCatalog
+from ..decision.features import transform_features
 from .action_space import decode_action
 from .dqn import QNetwork
 from .sac import HybridActor, TwinCritic
 
 
 REWARD = "independent_native_mae_minus_policy_mae"
-DURATION_LIMIT = 1024
-
-
-class StateEncoder:
-    """Causal state features and log-scaled durations capped at 1024 steps."""
-
-    def __init__(self, catalog: ActionCatalog, feature_names: list[str], *, group_rate_directions=False):
-        if len(set(feature_names)) != len(feature_names):
-            raise ValueError("state feature names must be unique")
-        self.catalog = catalog
-        self.feature_names = list(feature_names)
-        self.units = [unit.name for unit in catalog.capabilities.units]
-        self.names = ([*feature_names, "previous_action_steps"]
-                      + [f"disabled_steps_{name}" for name in self.units])
-        self.last_index = None
-        self.group_rate_directions = group_rate_directions
-        self.last_action_key = None
-        self.action_steps = 0
-        self.disabled_steps = dict.fromkeys(self.units, 0)
-
-    def encode(self, state):
-        if self.last_index is not None and state.index != self.last_index + 1:
-            raise ValueError("RL state history requires consecutive forecast origins")
-        action = state.previous_action
-        action_key = action
-        if action is not None and self.group_rate_directions:
-            directions = frozenset((name, np.sign(scale - 1.0))
-                                   for name, scale in action.learning_rate_scales.items() if scale != 1.0)
-            action_key = action.units, directions
-        if action is None:
-            self.action_steps = 0
-        else:
-            self.action_steps = self.action_steps + 1 if action_key == self.last_action_key else 1
-        active = action.units if action is not None else frozenset()
-        for unit in self.units:
-            self.disabled_steps[unit] = 0 if action is None or unit in active else self.disabled_steps[unit] + 1
-        raw = np.asarray([state.features[name] for name in self.feature_names], dtype=float)
-        values = np.where(np.isfinite(raw), raw, 0.0)
-        # A fixed transform is identical during learning and deployment and needs
-        # no statistics fitted on validation or test observations.
-        values = np.sign(values) * np.log1p(np.abs(values))
-        values = 5.0 * np.tanh(values / 5.0)
-        durations = [self.action_steps, *[self.disabled_steps[unit] for unit in self.units]]
-        history = np.log1p(np.minimum(durations, DURATION_LIMIT)) / np.log1p(DURATION_LIMIT)
-        self.last_index, self.last_action_key = state.index, action_key
-        return np.asarray([*values, *history], dtype=np.float32)
+MODEL_SCHEMA_VERSION = 5
 
 
 class RLPolicy:
-    """One fresh causal history per trajectory, with portable inference weights."""
+    """Use the same concept and adaptation signals as supervised policies."""
 
     def __init__(self, network, catalog, feature_names, hidden_sizes):
         self.network = network
         self.catalog = catalog
         self.feature_names = list(feature_names)
+        self.missing_values = np.array([1. if name == "relative_mae" else 0. for name in feature_names])
         self.hidden_sizes = tuple(hidden_sizes)
-        self.encoder = StateEncoder(catalog, feature_names, group_rate_directions=self.algorithm == "sac")
         self.device = next(network.parameters()).device
 
     @torch.no_grad()
     def __call__(self, state):
         if state.capabilities != self.catalog.capabilities:
             raise ValueError("policy and forecasting update capabilities differ")
-        self.observation = self.encoder.encode(state)
+        raw = np.asarray([state.features[name] for name in self.feature_names], dtype=float)
+        # A missing relative MAE denotes no evidence of a change from baseline.
+        values = np.where(np.isfinite(raw), raw, self.missing_values)
+        self.observation = np.clip(transform_features(values), -5., 5.).astype(np.float32)
         inputs = torch.as_tensor(self.observation[None, :], device=self.device)
         action = self._select(inputs)
-        self.last_selection["features"] = dict(zip(self.encoder.names, self.observation.tolist()))
+        self.last_selection["features"] = dict(state.features)
         return action
 
     def save(self, path: Path, *, metadata: dict):
         path = Path(path)
         record = {
-            "schema_version": 3, "algorithm": self.algorithm, "reward": REWARD,
+            "schema_version": MODEL_SCHEMA_VERSION, "algorithm": self.algorithm, "reward": REWARD,
             "catalog": self.catalog.to_dict(),
             "capabilities": [asdict(unit) for unit in self.catalog.capabilities.units],
-            "feature_names": self.feature_names, "observation_names": self.encoder.names,
+            "feature_names": self.feature_names,
             "hidden_sizes": list(self.hidden_sizes),
             "state_dict": {name: value.detach().cpu() for name, value in self.network.state_dict().items()},
             "metadata": metadata,
@@ -97,6 +56,7 @@ class RLPolicy:
         if self.algorithm == "dqn":
             record["action_space_mode"] = self.action_space_mode
         else:
+            record["fsnet_memory_always_on"] = self.network.fsnet_memory_always_on
             record["lr_bounds"] = list(self.network.lr_bounds)
             record["critics"] = {name: value.detach().cpu() for name, value in self.critics.state_dict().items()}
         temporary = path.with_suffix(path.suffix + ".tmp")
@@ -109,7 +69,7 @@ class RLPolicy:
     @classmethod
     def load(cls, path: Path, *, device: str = "cpu"):
         record = torch.load(path, map_location="cpu", weights_only=True)
-        if record["schema_version"] != 3 or record["reward"] != REWARD:
+        if record["schema_version"] != MODEL_SCHEMA_VERSION or record["reward"] != REWARD:
             raise ValueError("unsupported RL model artifact")
         algorithm = record["algorithm"]
         if cls is not RLPolicy and algorithm != cls.algorithm:
@@ -117,10 +77,7 @@ class RLPolicy:
         capabilities = UpdateCapabilities(tuple(UpdateUnit(**unit) for unit in record["capabilities"]))
         catalog = ActionCatalog.from_dict(record["catalog"], capabilities)
         features = record["feature_names"]
-        encoder = StateEncoder(catalog, features)
-        if encoder.names != record["observation_names"]:
-            raise ValueError("saved observation schema differs from this implementation")
-        width, hidden = len(encoder.names), record["hidden_sizes"]
+        width, hidden = len(features), record["hidden_sizes"]
         with torch.random.fork_rng(devices=[]):
             if algorithm == "dqn":
                 encodings = record["state_dict"]["action_encodings"]
@@ -128,7 +85,8 @@ class RLPolicy:
                     raise ValueError("action encodings differ from the saved catalog")
                 network = QNetwork(width, encodings, hidden)
             elif algorithm == "sac":
-                network = HybridActor(width, capabilities, hidden, lr_scales=record["lr_bounds"])
+                network = HybridActor(width, capabilities, hidden, lr_scales=record["lr_bounds"],
+                                      fsnet_memory_always_on=record.get("fsnet_memory_always_on", False))
                 critics = TwinCritic(width, len(catalog.encoding_names), hidden)
                 critics.load_state_dict(record["critics"])
             else:
@@ -192,7 +150,7 @@ class HybridSACPolicy(RLPolicy):
         action = decode_action(self.catalog.capabilities, self.replay_action, self.network.lr_bounds)
         # Aggregate continuous configurations by enabled units. The controller
         # also records each exact per-unit multiplier in decisions.jsonl.
-        names = [name for name in self.encoder.units if name in action.units]
+        names = [unit.name for unit in self.catalog.capabilities.units if unit.name in action.units]
         self.last_selection = {"action_id": "+".join(names) or "frozen",
                                "score_kind": "soft_discounted_native_mae_gain"}
         if self.deterministic:

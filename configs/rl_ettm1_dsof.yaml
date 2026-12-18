@@ -1,6 +1,6 @@
 # ETTm1 dsof: aligned with selector_ettm1_dsof_manual.yaml.
 # Offline 0%-20%, DQN training 20%-40%, online testing 40%-100%.
-# Use every causal state feature plus update history; save the final episode.
+# Use multiscale concept shifts and prediction feedback.
 seed: 0
 threads: 4
 data:
@@ -20,9 +20,6 @@ split:
   offline_fraction: 0.2
   train_end_fraction: 0.4
   test_end_fraction: 1.0
-collection:
-  feature_window: 32
-  error_window: 128
 rl:
   action_space_mode: catalog
   lr_scales: [0.1, 0.3, 1.0, 3.0]

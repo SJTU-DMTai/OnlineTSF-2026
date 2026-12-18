@@ -91,7 +91,7 @@ class UpdateController:
             prepared = self.adapter.prepare(item, training=item.current_context is not None)
             self.prepared.append(prepared)
             if self.features is not None:
-                self.features.observe(prepared)
+                self.features.observe(item)
         if feedback and feedback[0].current_context is not None:
             self._decide(feedback)
 
@@ -111,7 +111,7 @@ class UpdateController:
             needs_features = getattr(self.policy, "needs_features", True)
             if callable(needs_features):
                 needs_features = needs_features(self.index)
-            features = self.features.snapshot(self.method) if self.features is not None and needs_features else {}
+            features = self.features.snapshot() if self.features is not None and needs_features else {}
             state = DecisionState(self.index, self.context.clone() if self.measure_updates else self.context, feedback,
                                   self.capabilities, self.action, dict(self.schedule.counts), features)
             action = self.policy(state)

@@ -29,6 +29,7 @@ class RLConfig:
     validation_fraction: float = 0.2
     seed: int = 0
     device: str = "cpu"
+    fsnet_memory_always_on: bool = False
 
     def __post_init__(self):
         validate_lr_scales(self.lr_scales)
@@ -65,7 +66,7 @@ class RLConfig:
 
 
 def state_tower(observation_size, hidden_sizes):
-    layers = [nn.LayerNorm(observation_size)]
+    layers = []
     size = observation_size
     for width in hidden_sizes:
         layers.extend((nn.Linear(size, width), nn.ReLU()))

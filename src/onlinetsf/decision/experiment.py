@@ -24,13 +24,13 @@ from ..online import OnlineExecutor
 from .actions import UpdateAction, positive_integer
 from .catalog import ActionCatalog
 from .capabilities import UpdateCapabilities, UpdateUnit
-from .feature_selection import select_state_features
 from .collection import collect_experiment
-from .selector import ActionSelector, LOG1P_FEATURES, SelectorPolicy, resolve_ema_beta
+from .selector import ActionSelector, SelectorPolicy, resolve_ema_beta
 from .training import select_temperature
 from .ranking import RankingSelector
 from .model_specs import expand_model_specs
 from .rollout import RecordingPolicy, rng_state, restore_rng, step_dataset
+from .features import FEATURE_SCHEMA_VERSION
 from .preparation import load_interval, save_json
 
 
@@ -65,7 +65,7 @@ def train_experiment(data_directory: Path, output: Path, options: dict | None = 
     manifest = json.loads((data_directory / "manifest.json").read_text(encoding="utf-8"))
     if manifest["status"] != "complete":
         raise ValueError("collection must complete before selector training")
-    if manifest["schema_version"] != 5:
+    if manifest["schema_version"] != FEATURE_SCHEMA_VERSION:
         raise ValueError("recollect training data with the current feature schema")
     options = manifest["config"]["selectors"] if options is None else options
     jobs = expand_model_specs(options)
@@ -75,13 +75,11 @@ def train_experiment(data_directory: Path, output: Path, options: dict | None = 
     torch.manual_seed(seed)
     ranking = options.get("ranking", {})
     classification = options.get("classification", {})
-    if "feature_sets" in options:
-        raise ValueError("feature_sets is obsolete; ElasticNet selects from selectors.features or all collected features")
     torch.set_num_threads(manifest["config"].get("threads", 1))
     capabilities = UpdateCapabilities(tuple(UpdateUnit(**row) for row in manifest["capabilities"]))
     catalog = ActionCatalog.from_dict(manifest["catalog"], capabilities)
     with np.load(data_directory / "training.npz") as values:
-        states, gains, maes = values["states"], values["advantages"], values["maes"]
+        states, maes = values["states"], values["maes"]
         origins, label_ends = values["origins"], values["label_ends"]
         teacher_actions = values["teacher_actions"] if "teacher_actions" in values else None
     expected_ends = origins + manifest["h_act"] + manifest["h_tail"] + manifest["config"]["data"]["horizon"] - 1
@@ -92,24 +90,7 @@ def train_experiment(data_directory: Path, output: Path, options: dict | None = 
     results = []
     save_json(output / "manifest.json", {"status": "training", "data": str(data_directory.resolve()), "options": options, "seed": seed, "compact_output": compact_output})
     try:
-        names = options.get("features", manifest["feature_names"])
-        if not names or len(set(names)) != len(names) or set(names) - set(manifest["feature_names"]):
-            raise ValueError("selectors.features must contain unique collected feature names")
-        candidate_names = list(names)
-        candidate_states = states[:, [manifest["feature_names"].index(name) for name in candidate_names]]
-        selection_options = options.get("feature_selection", {})
-        began = perf_counter()
-        if selection_options is None:
-            selection = {"method": "none", "candidate_features": candidate_names,
-                         "selected_features": list(candidate_names), "parameters": {}}
-        else:
-            selection = select_state_features(candidate_states, gains, candidate_names, catalog.ids,
-                                              catalog.native_indices, **selection_options)
-        selection.update(seconds=perf_counter() - began, collection_sha256=collection_digest)
-        save_json(output / "feature_selection.json", selection)
-        names = selection["selected_features"]
-        states = candidate_states[:, [candidate_names.index(name) for name in names]]
-        print(f"Feature selection ({selection['method']}): {len(names)}/{len(candidate_names)} state features: {names}", flush=True)
+        names = manifest["feature_names"]
         for job in jobs:
             formulation, estimator, loss = job["formulation"], job["estimator"], job["loss"]
             began = perf_counter()
@@ -117,20 +98,16 @@ def train_experiment(data_directory: Path, output: Path, options: dict | None = 
             selector = selector_type(catalog, names, formulation, estimator,
                                       **({"r_max": ranking.get("r_max", 1.)} if loss == "top1_bpr" else {}),
                                       label_mode=job["label_mode"], parameters=job["parameters"],
-                                      seed=seed,
-                                      feature_window=manifest["config"]["collection"].get("feature_window", 32),
-                                      error_window=manifest["config"]["collection"].get("error_window", 128))
+                                      seed=seed)
             selector.tau = manifest["tau"]
             temperature_report = None
             if formulation == "classification" and loss == "default" and job["label_mode"] == "soft":
                 temperature = classification.get("temperature", "auto")
                 if temperature == "auto":
-                    temperature_selector = copy.copy(selector)
-                    temperature_selector.features = candidate_names
                     temperature_report = select_temperature(
-                        temperature_selector, candidate_states, maes, gains, origins, label_ends,
+                        selector, states, maes, origins, label_ends,
                         temperatures=classification.get("temperature_candidates", [.01, .02, .05, .1, .2]),
-                        cv_splits=classification.get("cv_splits", 3), feature_selection=selection_options)
+                        cv_splits=classification.get("cv_splits", 3))
                     temperature = temperature_report["temperature"]
                 else:
                     temperature_report = {"method": "fixed", "temperature": temperature}
@@ -165,10 +142,7 @@ def train_experiment(data_directory: Path, output: Path, options: dict | None = 
             save_json(directory / "metadata.json", {**row, "features": names, "catalog": catalog.to_dict(),
                                                     "action_encoding": catalog.encoding_names,
                                                     "parameters": selector.parameters,
-                                                    "feature_selection": selection["method"],
-                                                    "feature_selection_parameters": selection["parameters"],
-                                                    "feature_transforms": {name: "log1p" for name in names
-                                                                           if name in LOG1P_FEATURES},
+                                                    "feature_transform": "signed_log1p",
                                                     "collection_sha256": collection_digest})
             print(f"trained {job['directory']}", flush=True)
     except BaseException as error:

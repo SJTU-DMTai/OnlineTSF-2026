@@ -12,11 +12,11 @@ from torch import nn
 
 from .catalog import ActionCatalog
 from .actions import positive_integer
+from .features import transform_features
 
 
 FORMULATIONS = ("independent_regression", "shared_regression", "classification")
 ESTIMATORS = ("random_forest", "lightgbm", "mlp")
-LOG1P_FEATURES = ("volatility_ratio", "normalized_mean_shift", "trend_shift")
 FORMULATION_PARAMETERS = {
     "independent_regression": {
         "lightgbm": {"n_estimators": 100, "learning_rate": .03, "num_leaves": 3,
@@ -164,8 +164,7 @@ def fit_estimator(kind: str, x: np.ndarray, y: np.ndarray, *, classification: bo
 class ActionSelector:
     def __init__(self, catalog: ActionCatalog, features: list[str], formulation: str,
                  estimator: str, *, parameters: dict | None = None, seed: int = 0,
-                 feature_window: int = 32, error_window: int = 128, temperature: float = .05,
-                 label_mode: str = "soft") -> None:
+                 temperature: float = .05, label_mode: str = "soft") -> None:
         if formulation not in FORMULATIONS or estimator not in ESTIMATORS:
             raise ValueError("unknown selector formulation or estimator")
         if len(features) != len(set(features)):
@@ -179,7 +178,6 @@ class ActionSelector:
         self.seed = seed
         soft_targets(np.zeros((1, 1)), temperature)
         self.temperature = temperature
-        self.feature_window, self.error_window = feature_window, error_window
         self.tau = 64
         self.models = []
 
@@ -187,15 +185,8 @@ class ActionSelector:
         states = np.asarray(states, dtype=float)
         if states.ndim != 2 or states.shape[1] != len(self.features):
             raise ValueError("state matrix differs from the saved feature schema")
-        if not self.features:
-            # A constant input represents a state-independent action preference.
-            return np.zeros((len(states), 1))
-        missing = ~np.isfinite(states)
-        values = np.where(missing, self.medians, states)
-        for index, name in enumerate(self.features):
-            if name in LOG1P_FEATURES:
-                values[:, index] = np.log1p(values[:, index])
-        return (values - self.mean) / self.scale
+        values = np.where(np.isfinite(states), states, self.medians)
+        return np.clip((transform_features(values) - self.mean) / self.scale, -5., 5.)
 
     def design(self, states: np.ndarray) -> np.ndarray:
         states = self.transform(states)

@@ -27,8 +27,6 @@ collection:
   mode: reuse
   train_states: null
   anchor_epsilon: 0.0003
-  feature_window: 32
-  error_window: 128
 evaluation:
   ema_beta: null  # null: (h_act - 1) / (h_act + 1); 0 disables smoothing.
 selectors:
@@ -43,23 +41,6 @@ selectors:
     - {formulation: classification, estimator: random_forest}
     - {formulation: classification, estimator: lightgbm}
     - {formulation: classification, estimator: mlp}
-  feature_selection: null
-  features:
-  - channel_shift_fraction
-  - volatility_ratio
-  - autocorrelation_shift
-  - recent_mae
-  - error_ratio
-  - residual_bias_ratio
-  - expert_relative_gap
-  - combined_time_weight
-  - normalized_mean_shift
-  - trend_shift
-  - cross_correlation_shift
-  - error_volatility
-  - tail_error_ratio
-  - first_step_mae
-  - residual_autocorrelation
   parameters:
     random_forest:
       n_estimators: 200

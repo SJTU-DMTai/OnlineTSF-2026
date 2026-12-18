@@ -11,6 +11,14 @@ from ..decision.catalog import ActionCatalog
 
 
 DEFAULT_LR_SCALES = (0.1, 0.3, 1.0, 3.0)
+FSNET_MEMORIES = frozenset({"gradient_memory", "adaptation_memory"})
+
+
+def with_fsnet_memories(catalog: ActionCatalog) -> ActionCatalog:
+    entries = [(name, action) for name, action in zip(catalog.ids, catalog.actions, strict=True)
+               if FSNET_MEMORIES <= action.units]
+    ids, actions = zip(*entries)
+    return ActionCatalog(catalog.method, list(ids), list(actions), catalog.capabilities)
 
 
 def validate_lr_scales(lr_scales):
